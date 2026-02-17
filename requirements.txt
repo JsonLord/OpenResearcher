@@ -1,0 +1,11 @@
+gradio>=4.0.0
+transformers<5.0.0
+torch>=2.0.0
+httpx
+spaces
+# OpenResearcher DeepSearch Agent - Hugging Face Space
+bitsandbytes
+sentencepiece
+protobuf
+json5
+accelerate
