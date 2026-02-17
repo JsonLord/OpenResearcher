@@ -18,6 +18,7 @@ from typing import List, Dict, Any, Optional, Tuple, Generator
 import traceback
 import base64
 from transformers import AutoTokenizer
+from gradio_client import Client as GradioClient
 
 
 
@@ -30,10 +31,10 @@ except ImportError:
 # ============================================================
 # Configuration
 # ============================================================
-MODEL_NAME = os.getenv("MODEL_NAME", "OpenResearcher/Nemotron-3-Nano-30B-A3B")
-REMOTE_API_BASE = os.getenv("REMOTE_API_BASE", "")
-SERPER_API_KEY = os.getenv("SERPER_API_KEY", "")
-MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "4096"))  # Safe limit for ZeroGPU
+MODEL_NAME = os.getenv("MODEL_NAME", "alias-fast")
+REMOTE_API_BASE = os.getenv("REMOTE_API_BASE", "https://api.helmholtz-blablador.fz-juelich.de/v1")
+BLABLADOR_API_KEY = os.getenv("BLABLADOR_API_KEY", "")
+MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "4096"))
 
 # ============================================================
 # System Prompt & Tools
@@ -153,14 +154,21 @@ TOOL_CONTENT = """
 # Browser Tool Implementation
 # ============================================================
 class SimpleBrowser:
-    """Browser tool using Serper API."""
+    """Browser tool using victor/websearch Gradio API."""
 
-    def __init__(self, serper_key: str):
-        self.serper_key = serper_key
+    def __init__(self):
         self.pages: Dict[str, Dict] = {}
         self.page_stack: List[str] = []
         self.link_map: Dict[int, Dict] = {} # Map from cursor ID (int) to {url, title}
         self.used_citations = [] # List of cursor IDs (int) in order of first appearance
+        try:
+            # victor/websearch is a public space, but we can pass token if available
+            hf_token = os.getenv("HF_TOKEN", "")
+            # Use 'token' instead of 'hf_token' for Gradio Client
+            self.client = GradioClient("victor/websearch", token=hf_token if hf_token else None)
+        except Exception as e:
+            print(f"Error initializing Gradio client: {e}")
+            self.client = None
 
     @property
     def current_cursor(self) -> int:
@@ -178,11 +186,8 @@ class SimpleBrowser:
         return self.used_citations.index(cursor)
 
     def get_page_info(self, cursor: int) -> Optional[Dict[str, str]]:
-        # Prioritize link_map as it stores search result metadata
         if cursor in self.link_map:
             return self.link_map[cursor]
-            
-        # Fallback to page_stack for opened pages
         if 0 <= cursor < len(self.page_stack):
             url = self.page_stack[cursor]
             page = self.pages.get(url)
@@ -194,71 +199,104 @@ class SimpleBrowser:
         lines = text.split('\n')
         return '\n'.join(f"L{i + offset}: {line}" for i, line in enumerate(lines))
 
-    def _clean_links(self, results: List[Dict], query: str) -> Tuple[str, Dict[int, str]]:
-        link_map = {}
-        lines = []
+    def _parse_websearch_output(self, output: str) -> List[Dict]:
+        results = []
+        # Split by the separator ---, handling potential variations in newlines
+        parts = re.split(r'\n---\n|^\s*---\s*$', output, flags=re.MULTILINE)
+        for part in parts:
+            part = part.strip()
+            if not part or "Successfully extracted content" in part:
+                continue
 
-        for i, r in enumerate(results):
-            title = html.escape(r.get('title', 'No Title'))
-            url = r.get('link', r.get('url', ''))
-            snippet = html.escape(r.get('snippet', r.get('summary', '')))
+            title_match = re.search(r'## (.*)', part)
+            domain_match = re.search(r'\*\*Domain:\*\* (.*)', part)
+            url_match = re.search(r'\*\*URL:\*\* (.*)', part)
 
-            try:
-                domain = url.split('/')[2] if url else ''
-            except:
-                domain = ''
+            if title_match and url_match:
+                title = title_match.group(1).strip()
+                url = url_match.group(1).strip()
+                domain = domain_match.group(1).strip() if domain_match else ""
 
-            try:
-                domain = url.split('/')[2] if url else ''
-            except:
-                domain = ''
+                # Content starts after metadata
+                metadata_end = url_match.end()
+                content = part[metadata_end:].strip()
 
-            self.link_map[i] = {'url': url, 'title': title}
-            link_map[i] = {'url': url, 'title': title}
-            link_text = f"【{i}†{title}†{domain}】" if domain else f"【{i}†{title}】"
-            lines.append(f"{link_text}")
-            lines.append(f"  {snippet}")
-            lines.append("")
+                results.append({
+                    'title': title,
+                    'url': url,
+                    'domain': domain,
+                    'content': content
+                })
+        return results
 
-        return '\n'.join(lines), link_map
+    async def search(self, query: str, topn: int = 4) -> str:
+        if not self.client:
+            return "Error: Search client not initialized"
 
-    async def search(self, query: str, topn: int = 10) -> str:
-        url = "https://google.serper.dev/search"
-        headers = {'X-API-KEY': self.serper_key, 'Content-Type': 'application/json'}
-        payload = json.dumps({"q": query, "num": topn})
+        try:
+            # Call the Gradio API
+            loop = asyncio.get_event_loop()
+            result_str = await loop.run_in_executor(
+                None,
+                lambda: self.client.predict(
+                    query=query,
+                    search_type="search",
+                    num_results=topn,
+                    api_name="/search_web"
+                )
+            )
 
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post(url, headers=headers, data=payload, timeout=20.0)
-                if response.status_code != 200:
-                    return f"Error: Search failed with status {response.status_code}"
+            results = self._parse_websearch_output(result_str)
+            if not results:
+                return f"No results found for: '{query}'"
 
-                data = response.json()
-                results = data.get("organic", [])
-                if not results:
-                    return f"No results found for: '{query}'"
+            # Populate pages and link_map
+            new_link_map = {}
+            lines = []
 
-                content, new_link_map = self._clean_links(results, query)
-                self.link_map.update(new_link_map) # Merge new links
-                pseudo_url = f"web-search://q={query}&ts={int(time.time())}"
-                cursor = self.current_cursor + 1
+            for i, r in enumerate(results):
+                title = r['title']
+                url = r['url']
+                domain = r['domain']
+                content = r['content']
 
-                page_data = {
-                    'url': pseudo_url,
-                    'title': f"Search Results: {query}",
-                    'text': content,
-                    'urls': {str(k): v['url'] for k, v in new_link_map.items()}
+                # Create a snippet for the search result view
+                snippet = content[:200].replace('\n', ' ') + "..."
+
+                self.link_map[i] = {'url': url, 'title': title}
+                new_link_map[i] = {'url': url, 'title': title}
+
+                # Cache the full content
+                self.pages[url] = {
+                    'url': url,
+                    'title': title,
+                    'text': content
                 }
-                self.pages[pseudo_url] = page_data
-                self.page_stack.append(pseudo_url)
 
-                header = f"{page_data['title']} ({pseudo_url})\n**viewing lines [0 - {len(content.split(chr(10)))-1}]**\n\n"
-                body = self._format_line_numbers(content)
+                link_text = f"【{i}†{title}†{domain}】" if domain else f"【{i}†{title}】"
+                lines.append(f"{link_text}")
+                lines.append(f"  {snippet}")
+                lines.append("")
 
-                return f"[{cursor}] {header}{body}"
+            formatted_content = '\n'.join(lines)
+            pseudo_url = f"web-search://q={query}&ts={int(time.time())}"
+            cursor = self.current_cursor + 1
 
-            except Exception as e:
-                return f"Error during search: {str(e)}"
+            self.pages[pseudo_url] = {
+                'url': pseudo_url,
+                'title': f"Search Results: {query}",
+                'text': formatted_content,
+                'urls': {str(k): v['url'] for k, v in new_link_map.items()}
+            }
+            self.page_stack.append(pseudo_url)
+
+            header = f"Search Results: {query} ({pseudo_url})\n**viewing lines [0 - {len(formatted_content.split(chr(10)))-1}]**\n\n"
+            body = self._format_line_numbers(formatted_content)
+
+            return f"[{cursor}] {header}{body}"
+
+        except Exception as e:
+            return f"Error during search: {str(e)}"
 
     async def open(self, id: int | str = -1, cursor: int = -1, loc: int = -1, num_lines: int = -1, **kwargs) -> str:
         target_url = None
@@ -288,50 +326,23 @@ class SimpleBrowser:
         if not target_url:
             return "Error: Could not determine target URL"
 
-        headers = {'X-API-KEY': self.serper_key, 'Content-Type': 'application/json'}
-        payload = json.dumps({"url": target_url})
+        # Check if we already have the page content cached
+        if target_url in self.pages:
+            page = self.pages[target_url]
+            text = page['text']
+            lines = text.split('\n')
 
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post("https://scrape.serper.dev/", headers=headers, data=payload, timeout=30.0)
-                if response.status_code != 200:
-                    return f"Error fetching URL: {response.status_code}"
+            new_cursor = self.current_cursor + 1
+            self.page_stack.append(target_url)
 
-                data = response.json()
-                text = data.get("text", "")
-                title = data.get("metadata", {}).get("title", "") if isinstance(data.get("metadata"), dict) else ""
+            start = max(0, loc) if loc >= 0 else 0
+            end = min(len(lines), start + num_lines) if num_lines > 0 else len(lines)
 
-                if not text:
-                    return f"No content found at URL"
+            header = f"{page['title']} ({target_url})\n**viewing lines [{start} - {end-1}] of {len(lines)-1}**\n\n"
+            body = self._format_line_numbers('\n'.join(lines[start:end]), offset=start)
+            return f"[{new_cursor}] {header}{body}"
 
-                lines = text.split('\n')
-                content = '\n'.join(lines)
-
-                max_lines = 150
-                if len(lines) > max_lines:
-                    content = '\n'.join(lines[:max_lines]) + "\n\n...(content truncated)..."
-
-                new_cursor = self.current_cursor + 1
-                page_data = {
-                    'url': target_url,
-                    'title': title or target_url,
-                    'text': content,
-                    'urls': {}
-                }
-                self.pages[target_url] = page_data
-                self.page_stack.append(target_url)
-
-                start = max(0, loc) if loc >= 0 else 0
-                display_lines = content.split('\n')
-                end = min(len(display_lines), start + num_lines) if num_lines > 0 else len(display_lines)
-
-                header = f"{title or target_url} ({target_url})\n**viewing lines [{start} - {end-1}] of {len(display_lines)-1}**\n\n"
-                body = self._format_line_numbers('\n'.join(display_lines[start:end]), offset=start)
-
-                return f"[{new_cursor}] {header}{body}"
-
-            except Exception as e:
-                return f"Error fetching URL: {str(e)}"
+        return f"Error: Content for {target_url} not found in search results. The current search API only provides content for pages returned in search results."
 
     def find(self, pattern: str, cursor: int = -1) -> str:
         if not self.page_stack:
@@ -389,10 +400,12 @@ tokenizer = None
 def load_tokenizer():
     global tokenizer
     if tokenizer is None:
-        print(f"Loading tokenizer: {MODEL_NAME}")
+        # We use Nemotron as a proxy tokenizer for token counting
+        token_model = "OpenResearcher/Nemotron-3-Nano-30B-A3B"
+        print(f"Loading tokenizer: {token_model}")
         try:
             tokenizer = AutoTokenizer.from_pretrained(
-                MODEL_NAME,
+                token_model,
                 trust_remote_code=True
             )
             print("Tokenizer loaded successfully!")
@@ -765,7 +778,7 @@ def render_tool_result(result: str, fn_name: str) -> str:
     if len(result) > max_length:
         formatted_result = formatted_result[:max_length] + '<br><br><em style="color: #9ca3af;">...(content truncated for display)...</em>'
     
-    return f'''<div class="result-card-expanded" style="border-left: 3px solid {border_color};">
+    return f'''<div class="result-card-expanded" style="border-left: 3_solid {border_color};">
 <div class="result-header-expanded">{tool_label}</div>
 <div class="result-content-expanded" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', sans-serif; line-height: 1.7; color: #374151;">{title_html}{formatted_result}</div>
 </div>'''
@@ -789,20 +802,32 @@ def render_user_message(question: str) -> str:
 
 
 # ============================================================
-# Remote API Generation (via vLLM-compatible endpoint)
+# Remote API Generation (via OpenAI-compatible endpoint)
 # ============================================================
 
+def count_tokens(text: str) -> int:
+    """Count tokens in text using the loaded tokenizer."""
+    try:
+        tok = load_tokenizer()
+        return len(tok.encode(text))
+    except Exception:
+        # Fallback to rough estimate if tokenizer fails
+        return len(text) // 4
 
 async def generate_response(prompt: str, max_new_tokens: int = MAX_NEW_TOKENS) -> str:
-    """Generate response using vLLM OpenAI-compatible API."""
-    # Use /completions endpoint for raw prompt
+    """Generate response using OpenAI-compatible API with model switching."""
+    # Choose model based on prompt length
+    prompt_tokens = count_tokens(prompt)
+    selected_model = "alias-large" if prompt_tokens > 4000 else "alias-fast"
+
     url = f"{REMOTE_API_BASE}/completions"
     headers = {
-        "Content-Type": "application/json",
-        "ngrok-skip-browser-warning": "true",  # 绕过 ngrok 免费版的浏览器警告页面
+        "Content-Type": "application/json"
     }
+    if BLABLADOR_API_KEY and BLABLADOR_API_KEY.strip():
+        headers["Authorization"] = f"Bearer {BLABLADOR_API_KEY.strip()}"
     payload = {
-        "model": MODEL_NAME,
+        "model": selected_model,
         "prompt": prompt,
         "max_tokens": max_new_tokens,
         "temperature": 0.7,
@@ -814,7 +839,7 @@ async def generate_response(prompt: str, max_new_tokens: int = MAX_NEW_TOKENS) -
         response = await client.post(url, json=payload, headers=headers, timeout=300.0)
         
     if response.status_code != 200:
-        raise Exception(f"vLLM API error {response.status_code}: {response.text}")
+        raise Exception(f"LLM API error {response.status_code}: {response.text}")
 
     data = response.json()
     return data["choices"][0]["text"]
@@ -825,7 +850,6 @@ async def generate_response(prompt: str, max_new_tokens: int = MAX_NEW_TOKENS) -
 # ============================================================
 async def run_agent_streaming(
     question: str,
-    serper_key: str,
     max_rounds: int
 ) -> Generator[str, None, None]:
     global tokenizer
@@ -834,11 +858,10 @@ async def run_agent_streaming(
         yield "<p style='color: var(--body-text-color-subdued); text-align: center; padding: 2rem;'>Please enter a question to begin.</p>"
         return
 
-    if not serper_key:
+    if not BLABLADOR_API_KEY:
         yield """<div class="error-message">
-            <p><strong>Serper API Key Required</strong></p>
-            <p>Please configure your Serper API Key in the left sidebar under <strong>Settings</strong>.</p>
-            <p>Don't have an API key? <a href="https://serper.dev/" target="_blank" style="color: #667eea; text-decoration: underline;">Get one here →</a></p>
+            <p><strong>BLABLADOR_API_KEY Missing</strong></p>
+            <p>The Blablador API Key is not configured in the Space secrets. Please add it to your Space settings.</p>
         </div>"""
         return
 
@@ -849,7 +872,7 @@ async def run_agent_streaming(
         yield f"<p style='color:#dc2626;'>Error loading tokenizer: {html.escape(str(e))}</p>"
         return
 
-    browser = SimpleBrowser(serper_key)
+    browser = SimpleBrowser()
     tools = json.loads(TOOL_CONTENT)
 
     system_prompt = DEVELOPER_CONTENT + f"\n\nToday's date: {datetime.now().strftime('%Y-%m-%d')}"
@@ -886,7 +909,7 @@ async def run_agent_streaming(
                 html_parts.append('<div class="thinking-streaming">Processing...</div>')
                 yield ''.join(html_parts)
 
-                # Call ZeroGPU function
+                # Call generation function
                 generated = await generate_response(prompt, max_new_tokens=MAX_NEW_TOKENS)
                 
                 # Remove placeholder
@@ -947,7 +970,7 @@ async def run_agent_streaming(
                 result = ""
                 try:
                     if actual_fn == "search":
-                        result = await browser.search(args.get("query", ""), args.get("topn", 10))
+                        result = await browser.search(args.get("query", ""), args.get("topn", 4))
                     elif actual_fn == "open":
                         result = await browser.open(**args)
                     elif actual_fn == "find":
@@ -2344,15 +2367,13 @@ def create_interface():
     """
     
     with gr.Blocks(css=INLINE_CSS, theme=gr.themes.Soft(), js=CAROUSEL_JS) as demo:
-        # Header with logo and title images - convert to base64 for proper rendering
-        # Files are in the same directory as app.py (test1/)
+        # Header with logo and title images
         logo_path = os.path.join(script_dir, "or-logo1.png")
         title_path = os.path.join(script_dir, "openresearcher-title.svg")
 
         logo_base64 = image_to_base64(logo_path)
         title_base64 = image_to_base64(title_path)
 
-        # Build header HTML with base64 images
         header_html = f"""
         <div style="
             text-align: center;
@@ -2406,16 +2427,6 @@ def create_interface():
                         <span class="settings-title">⚙️ Settings</span>
                     </div>
                     ''')
-                    serper_input = gr.Textbox(
-                        label="",
-                        value=SERPER_API_KEY,
-                        type="password",
-                        placeholder="Enter your Serper API key...",
-                        show_label=False,
-                        elem_id="serper-api-input",
-                        container=False,
-                        visible=False
-                    )
                     max_rounds_input = gr.Slider(
                         minimum=1,
                         maximum=200,
@@ -2513,7 +2524,7 @@ def create_interface():
                     clear_btn = gr.Button("🗑 Clear", scale=1)
 
         # Function to hide welcome and show output
-        async def start_research(question, serper_key, max_rounds):
+        async def start_research(question, max_rounds):
             # Generator that first hides welcome, then streams results
             # Also clears the input box for the next question
             
@@ -2521,13 +2532,13 @@ def create_interface():
             # IMPORTANT: Don't use empty string for output, or JS will hide the output area!
             yield "", '<div style="text-align: center; padding: 2rem; color: #6b7280;">Delving into it...</div>', ""
             
-            async for result in run_agent_streaming(question, serper_key, max_rounds):
+            async for result in run_agent_streaming(question, max_rounds):
                 yield "", result, ""
 
         # Event handlers
         submit_event = submit_btn.click(
             fn=start_research,
-            inputs=[question_input, serper_input, max_rounds_input],
+            inputs=[question_input, max_rounds_input],
             outputs=[welcome_html, output_area, question_input],
             show_progress="hidden",
             concurrency_limit=20
@@ -2535,7 +2546,7 @@ def create_interface():
 
         question_input.submit(
             fn=start_research,
-            inputs=[question_input, serper_input, max_rounds_input],
+            inputs=[question_input, max_rounds_input],
             outputs=[welcome_html, output_area, question_input],
             show_progress="hidden",
             concurrency_limit=20
@@ -2563,7 +2574,7 @@ def create_interface():
 
 if __name__ == "__main__":
     print("="*60)
-    print("OpenResearcher DeepSearch Agent - ZeroGPU Space")
+    print("OpenResearcher DeepSearch Agent - Helmholtz Blablador Provider")
     print("="*60)
     demo = create_interface()
     demo.queue(default_concurrency_limit=20).launch()
