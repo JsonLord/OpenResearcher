@@ -17,7 +17,12 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, Generator
 import traceback
 import base64
-from transformers import AutoTokenizer
+import torch
+import spaces
+import yaml
+from transformers import AutoTokenizer, AutoModelForCausalLM
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
 
 
 
@@ -30,10 +35,29 @@ except ImportError:
 # ============================================================
 # Configuration
 # ============================================================
+# Primary: local ZeroGPU inference of this model.
 MODEL_NAME = os.getenv("MODEL_NAME", "OpenResearcher/Nemotron-3-Nano-30B-A3B")
-REMOTE_API_BASE = os.getenv("REMOTE_API_BASE", "")
+# Backup: only used if local inference raises an error (no GPU, OOM, load
+# failure, etc). Configure as Space secrets to point at any OpenAI-compatible
+# chat completions endpoint (OpenAI, Azure OpenAI, OpenRouter, Together,
+# Groq, a self-hosted vLLM/TGI server, etc.)
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "").rstrip("/")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "") or MODEL_NAME
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY", "")
+# Self-hosted Jina MCP server. Its own JINA_API_KEY is configured on that
+# server, so no key is needed here. Used exclusively for web search
+# (search_web tool) - self-hosted SearXNG was tried but Hugging Face's
+# abuse-detector auto-paused it (cmdline/process-name match on "searxng"),
+# so it's not viable here. Also used as the primary scraping backend
+# (read_url tool, with direct HTTP fetch then Serper as fallbacks for
+# scraping only).
+JINA_MCP_BASE_URL = os.getenv("JINA_MCP_BASE_URL", "https://leon4gr45-jina.hf.space").rstrip("/")
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "4096"))  # Safe limit for ZeroGPU
+# Input budget for the conversation history sent each round. Kept
+# conservative by default since it must work across whatever model is
+# actually configured (local or cloud) - override per-model via env if needed.
+MAX_CONTEXT_TOKENS = int(os.getenv("MAX_CONTEXT_TOKENS", "100000"))
 
 # ============================================================
 # System Prompt & Tools
@@ -222,43 +246,73 @@ class SimpleBrowser:
 
         return '\n'.join(lines), link_map
 
+    async def _jina_search(self, query: str, topn: int) -> Optional[List[Dict]]:
+        if not JINA_MCP_BASE_URL:
+            return None
+
+        async def _do_call():
+            async with streamablehttp_client(f"{JINA_MCP_BASE_URL}/v1") as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool("search_web", {"query": query, "num": topn})
+                    if result.isError or not result.content:
+                        raise Exception("Jina search_web returned an error or empty content")
+                    results = []
+                    for block in result.content:
+                        raw = getattr(block, "text", "")
+                        if not raw:
+                            continue
+                        try:
+                            data = yaml.safe_load(raw)
+                        except Exception:
+                            continue
+                        if isinstance(data, dict):
+                            results.append({
+                                "title": data.get("title", "") or "",
+                                "link": data.get("url", "") or "",
+                                "snippet": data.get("snippet", "") or "",
+                            })
+                    return results
+
+        try:
+            results = await asyncio.wait_for(
+                _retry_with_backoff(_do_call, retries=2, initial_delay=5.0, backoff=2.0),
+                timeout=60.0,
+            )
+        except Exception as e:
+            print(f"Jina search_web failed after retries: {e}")
+            return None
+
+        return results[:topn] or None
+
     async def search(self, query: str, topn: int = 10) -> str:
-        url = "https://google.serper.dev/search"
-        headers = {'X-API-KEY': self.serper_key, 'Content-Type': 'application/json'}
-        payload = json.dumps({"q": query, "num": topn})
+        try:
+            results = await self._jina_search(query, topn)
 
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post(url, headers=headers, data=payload, timeout=20.0)
-                if response.status_code != 200:
-                    return f"Error: Search failed with status {response.status_code}"
+            if not results:
+                return f"No results found for: '{query}'"
 
-                data = response.json()
-                results = data.get("organic", [])
-                if not results:
-                    return f"No results found for: '{query}'"
+            content, new_link_map = self._clean_links(results, query)
+            self.link_map.update(new_link_map) # Merge new links
+            pseudo_url = f"web-search://q={query}&ts={int(time.time())}"
+            cursor = self.current_cursor + 1
 
-                content, new_link_map = self._clean_links(results, query)
-                self.link_map.update(new_link_map) # Merge new links
-                pseudo_url = f"web-search://q={query}&ts={int(time.time())}"
-                cursor = self.current_cursor + 1
+            page_data = {
+                'url': pseudo_url,
+                'title': f"Search Results: {query}",
+                'text': content,
+                'urls': {str(k): v['url'] for k, v in new_link_map.items()}
+            }
+            self.pages[pseudo_url] = page_data
+            self.page_stack.append(pseudo_url)
 
-                page_data = {
-                    'url': pseudo_url,
-                    'title': f"Search Results: {query}",
-                    'text': content,
-                    'urls': {str(k): v['url'] for k, v in new_link_map.items()}
-                }
-                self.pages[pseudo_url] = page_data
-                self.page_stack.append(pseudo_url)
+            header = f"{page_data['title']} ({pseudo_url})\n**viewing lines [0 - {len(content.split(chr(10)))-1}]**\n\n"
+            body = self._format_line_numbers(content)
 
-                header = f"{page_data['title']} ({pseudo_url})\n**viewing lines [0 - {len(content.split(chr(10)))-1}]**\n\n"
-                body = self._format_line_numbers(content)
+            return f"[{cursor}] {header}{body}"
 
-                return f"[{cursor}] {header}{body}"
-
-            except Exception as e:
-                return f"Error during search: {str(e)}"
+        except Exception as e:
+            return f"Error during search: {str(e)}"
 
     async def open(self, id: int | str = -1, cursor: int = -1, loc: int = -1, num_lines: int = -1, **kwargs) -> str:
         target_url = None
@@ -288,6 +342,73 @@ class SimpleBrowser:
         if not target_url:
             return "Error: Could not determine target URL"
 
+        try:
+            text, title = await self._jina_scrape(target_url)
+            if not text:
+                text, title = await self._direct_fetch(target_url)
+            if not text and self.serper_key:
+                text, title = await self._serper_scrape(target_url)
+
+            if not text:
+                return f"No content found at URL"
+
+            lines = text.split('\n')
+            content = '\n'.join(lines)
+
+            max_lines = 150
+            if len(lines) > max_lines:
+                content = '\n'.join(lines[:max_lines]) + "\n\n...(content truncated)..."
+
+            new_cursor = self.current_cursor + 1
+            page_data = {
+                'url': target_url,
+                'title': title or target_url,
+                'text': content,
+                'urls': {}
+            }
+            self.pages[target_url] = page_data
+            self.page_stack.append(target_url)
+
+            start = max(0, loc) if loc >= 0 else 0
+            display_lines = content.split('\n')
+            end = min(len(display_lines), start + num_lines) if num_lines > 0 else len(display_lines)
+
+            header = f"{title or target_url} ({target_url})\n**viewing lines [{start} - {end-1}] of {len(display_lines)-1}**\n\n"
+            body = self._format_line_numbers('\n'.join(display_lines[start:end]), offset=start)
+
+            return f"[{new_cursor}] {header}{body}"
+
+        except Exception as e:
+            return f"Error fetching URL: {str(e)}"
+
+    async def _jina_scrape(self, target_url: str) -> Tuple[str, str]:
+        """Primary page fetch: Jina MCP server's read_url tool (clean extraction)."""
+        if not JINA_MCP_BASE_URL:
+            return "", ""
+        try:
+            return await asyncio.wait_for(self._jina_scrape_call(target_url), timeout=45.0)
+        except Exception:
+            return "", ""
+
+    async def _jina_scrape_call(self, target_url: str) -> Tuple[str, str]:
+        async with streamablehttp_client(f"{JINA_MCP_BASE_URL}/v1") as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool("read_url", {"url": target_url})
+                if result.isError or not result.content:
+                    return "", ""
+                raw = getattr(result.content[0], "text", "")
+                if not raw:
+                    return "", ""
+                try:
+                    data = yaml.safe_load(raw)
+                except Exception:
+                    return raw, ""
+                if isinstance(data, dict):
+                    return data.get("content", "") or "", data.get("title", "") or ""
+                return raw, ""
+
+    async def _serper_scrape(self, target_url: str) -> Tuple[str, str]:
         headers = {'X-API-KEY': self.serper_key, 'Content-Type': 'application/json'}
         payload = json.dumps({"url": target_url})
 
@@ -295,43 +416,37 @@ class SimpleBrowser:
             try:
                 response = await client.post("https://scrape.serper.dev/", headers=headers, data=payload, timeout=30.0)
                 if response.status_code != 200:
-                    return f"Error fetching URL: {response.status_code}"
-
+                    return "", ""
                 data = response.json()
-                text = data.get("text", "")
                 title = data.get("metadata", {}).get("title", "") if isinstance(data.get("metadata"), dict) else ""
+                return data.get("text", ""), title
+            except Exception:
+                return "", ""
 
-                if not text:
-                    return f"No content found at URL"
+    async def _direct_fetch(self, target_url: str) -> Tuple[str, str]:
+        """Primary page fetch: plain HTTP GET + HTML-to-text, no API key required."""
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            try:
+                response = await client.get(
+                    target_url,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; OpenResearcherBot/1.0)"},
+                    timeout=20.0,
+                )
+                if response.status_code != 200:
+                    return "", ""
+                raw_html = response.text
+            except Exception:
+                return "", ""
 
-                lines = text.split('\n')
-                content = '\n'.join(lines)
+        title_match = re.search(r'<title[^>]*>(.*?)</title>', raw_html, re.IGNORECASE | re.DOTALL)
+        title = html.unescape(title_match.group(1).strip()) if title_match else ""
 
-                max_lines = 150
-                if len(lines) > max_lines:
-                    content = '\n'.join(lines[:max_lines]) + "\n\n...(content truncated)..."
-
-                new_cursor = self.current_cursor + 1
-                page_data = {
-                    'url': target_url,
-                    'title': title or target_url,
-                    'text': content,
-                    'urls': {}
-                }
-                self.pages[target_url] = page_data
-                self.page_stack.append(target_url)
-
-                start = max(0, loc) if loc >= 0 else 0
-                display_lines = content.split('\n')
-                end = min(len(display_lines), start + num_lines) if num_lines > 0 else len(display_lines)
-
-                header = f"{title or target_url} ({target_url})\n**viewing lines [{start} - {end-1}] of {len(display_lines)-1}**\n\n"
-                body = self._format_line_numbers('\n'.join(display_lines[start:end]), offset=start)
-
-                return f"[{new_cursor}] {header}{body}"
-
-            except Exception as e:
-                return f"Error fetching URL: {str(e)}"
+        body = re.sub(r'(?is)<(script|style|noscript|svg|head).*?</\1>', ' ', raw_html)
+        body = re.sub(r'(?s)<[^>]+>', '\n', body)
+        text = html.unescape(body)
+        text = re.sub(r'[ \t]+', ' ', text)
+        text = re.sub(r'\n\s*\n+', '\n\n', text).strip()
+        return text, title
 
     def find(self, pattern: str, cursor: int = -1) -> str:
         if not self.page_stack:
@@ -382,26 +497,44 @@ class SimpleBrowser:
 
 
 # ============================================================
-# Tokenizer Loading
+# Local Model Loading (primary inference path, via ZeroGPU)
 # ============================================================
 tokenizer = None
+local_model = None
 
-def load_tokenizer():
-    global tokenizer
+def load_local_model():
+    global tokenizer, local_model
     if tokenizer is None:
         print(f"Loading tokenizer: {MODEL_NAME}")
-        try:
-            tokenizer = AutoTokenizer.from_pretrained(
-                MODEL_NAME,
-                trust_remote_code=True
-            )
-            print("Tokenizer loaded successfully!")
-        except Exception as e:
-            print(f"Error loading tokenizer: {e}")
-            import traceback
-            traceback.print_exc()
-            raise
-    return tokenizer
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
+        print("Tokenizer loaded successfully!")
+    if local_model is None:
+        print(f"Loading local model: {MODEL_NAME}")
+        local_model = AutoModelForCausalLM.from_pretrained(
+            MODEL_NAME,
+            trust_remote_code=True,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+        )
+        print("Local model loaded successfully!")
+    return tokenizer, local_model
+
+
+@spaces.GPU(duration=120)
+def _local_generate_sync(prompt: str, max_new_tokens: int) -> str:
+    tok, model = load_local_model()
+    inputs = tok(prompt, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            temperature=0.7,
+            top_p=0.9,
+            do_sample=True,
+            pad_token_id=tok.eos_token_id or tok.pad_token_id,
+        )
+    new_tokens = output_ids[0][inputs["input_ids"].shape[1]:]
+    return tok.decode(new_tokens, skip_special_tokens=True)
 
 # ============================================================
 # Text Processing
@@ -480,6 +613,20 @@ def is_final_answer(text: str) -> bool:
         'final answer:' in t or
         ('exact answer:' in t and 'confidence:' in t)
     )
+
+
+def extract_goal_met(text: str) -> Optional[bool]:
+    """Look for the explicit <goal_met>true|false</goal_met> tag the model is
+    instructed to emit each round. Returns None if absent (caller should fall
+    back to the older is_final_answer() heuristic)."""
+    match = re.search(r'<goal_met>\s*(true|false)\s*</goal_met>', text, re.IGNORECASE)
+    if match:
+        return match.group(1).lower() == "true"
+    return None
+
+
+def strip_goal_met_tag(text: str) -> str:
+    return re.sub(r'<goal_met>\s*(?:true|false)\s*</goal_met>', '', text, flags=re.IGNORECASE).strip()
 
 # ============================================================
 # HTML Rendering Helpers (From app_local.py)
@@ -789,70 +936,383 @@ def render_user_message(question: str) -> str:
 
 
 # ============================================================
-# Remote API Generation (via vLLM-compatible endpoint)
+# Retry helper: transient/proxy errors (5xx, timeouts, connection drops)
+# are retried with backoff starting at 30s; a non-retryable error (4xx)
+# raises immediately.
+# ============================================================
+class _NonRetryableError(Exception):
+    pass
+
+
+async def _retry_with_backoff(coro_factory, retries: int = 3, initial_delay: float = 30.0, backoff: float = 2.0):
+    delay = initial_delay
+    for attempt in range(retries + 1):
+        try:
+            return await coro_factory()
+        except _NonRetryableError as e:
+            raise Exception(str(e))
+        except Exception as e:
+            if attempt == retries:
+                raise
+            print(f"Request failed (attempt {attempt + 1}/{retries + 1}): {e}. Retrying in {delay:.0f}s...")
+            await asyncio.sleep(delay)
+            delay *= backoff
+
+
+# ============================================================
+# Context-length management: the ReAct loop appends a search/open/find
+# result to `messages` every round, so long exploratory runs can blow past
+# the model's context window. Compression happens in three places:
+#   1. append-time truncation of individual tool results (already capped,
+#      e.g. open()'s 150-line limit)
+#   2. proactively, before each generation call, if the running total is
+#      over MAX_CONTEXT_TOKENS (see compress_messages() usage below)
+#   3. reactively, if a "context length exceeded" error still slips through
+#      (see the except-block in run_agent_streaming)
 # ============================================================
 
 
-async def generate_response(prompt: str, max_new_tokens: int = MAX_NEW_TOKENS) -> str:
-    """Generate response using vLLM OpenAI-compatible API."""
-    # Use /completions endpoint for raw prompt
-    url = f"{REMOTE_API_BASE}/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "ngrok-skip-browser-warning": "true",  # 绕过 ngrok 免费版的浏览器警告页面
-    }
+def estimate_tokens(messages: List[Dict[str, Any]]) -> int:
+    """Fast, provider-agnostic approximation (~4 chars/token) - good enough
+    to trigger compression before the model's own hard error does."""
+    total_chars = 0
+    for m in messages:
+        total_chars += len(str(m.get("content") or ""))
+        if m.get("tool_calls"):
+            total_chars += len(json.dumps(m["tool_calls"]))
+    return total_chars // 4
+
+
+def compress_messages(messages: List[Dict[str, Any]], keep_last_rounds: int = 3) -> List[Dict[str, Any]]:
+    """Keep the system+user messages and the most recent rounds verbatim;
+    aggressively truncate older assistant/tool content to a short excerpt."""
+    if len(messages) < 2:
+        return messages
+    head = messages[:2]
+    rest = messages[2:]
+    tail_count = keep_last_rounds * 2
+    if len(rest) <= tail_count:
+        return messages
+
+    body, tail = rest[:-tail_count], rest[-tail_count:]
+    compressed_body = []
+    for m in body:
+        content = m.get("content") or ""
+        if len(content) > 400:
+            omitted = len(content) - 400
+            content = content[:400] + f"\n...[{omitted} chars truncated to save context]"
+            m = {**m, "content": content}
+        compressed_body.append(m)
+    return head + compressed_body + tail
+
+
+# Field names various OpenAI-compatible servers (vLLM, OpenRouter, LocalAI,
+# etc.) use to report a model's context length in GET /models. The official
+# OpenAI API itself doesn't include this, so absence just means "unknown".
+_CONTEXT_LENGTH_FIELDS = (
+    "context_length", "max_model_len", "context_window",
+    "max_context_length", "max_input_tokens", "n_ctx",
+)
+_cloud_context_limit_cache: Dict[str, Optional[int]] = {}
+
+
+async def _detect_cloud_context_limit() -> Optional[int]:
+    """Best-effort: query {OPENAI_BASE_URL}/models and read off the
+    configured OPENAI_MODEL's context length, if the server reports one."""
+    if not OPENAI_BASE_URL:
+        return None
+    cache_key = f"{OPENAI_BASE_URL}::{OPENAI_MODEL}"
+    if cache_key in _cloud_context_limit_cache:
+        return _cloud_context_limit_cache[cache_key]
+
+    headers = {}
+    if OPENAI_API_KEY:
+        headers["Authorization"] = f"Bearer {OPENAI_API_KEY}"
+
+    limit = None
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(f"{OPENAI_BASE_URL}/models", headers=headers, timeout=15.0)
+        if response.status_code == 200:
+            entries = response.json().get("data", [])
+            entry = next((m for m in entries if m.get("id") == OPENAI_MODEL), None)
+            if entry:
+                for field in _CONTEXT_LENGTH_FIELDS:
+                    value = entry.get(field)
+                    if isinstance(value, (int, float)) and value > 0:
+                        limit = int(value)
+                        print(f"Detected context limit for {OPENAI_MODEL} via /models: {limit} ({field})")
+                        break
+    except Exception as e:
+        print(f"Could not auto-detect context limit from {OPENAI_BASE_URL}/models: {e}")
+
+    _cloud_context_limit_cache[cache_key] = limit  # cache the miss too, avoid re-querying every round
+    return limit
+
+
+def _detect_local_context_limit() -> Optional[int]:
+    """Best-effort: read the context length straight off the already-loaded
+    local model's config (no extra call needed)."""
+    if local_model is None:
+        return None
+    config = getattr(local_model, "config", None)
+    if config is None:
+        return None
+    for attr in ("max_position_embeddings", "n_positions", "n_ctx", "seq_length", "max_sequence_length"):
+        value = getattr(config, attr, None)
+        if isinstance(value, int) and value > 0:
+            return value
+    return None
+
+
+async def get_context_budget(mode: str) -> int:
+    """Auto-detected input token budget for whichever backend(s) this mode
+    can use, falling back to MAX_CONTEXT_TOKENS if nothing is detectable.
+    In "auto" mode, uses the tighter of the two limits since either backend
+    might end up serving the request."""
+    candidates = []
+    if mode in ("auto", "local"):
+        local_limit = _detect_local_context_limit()
+        if local_limit:
+            candidates.append(local_limit)
+    if mode in ("auto", "cloud"):
+        cloud_limit = await _detect_cloud_context_limit()
+        if cloud_limit:
+            candidates.append(cloud_limit)
+
+    if not candidates:
+        return MAX_CONTEXT_TOKENS
+
+    detected = min(candidates)
+    return max(detected - MAX_NEW_TOKENS - 2048, 2048)
+
+
+# ============================================================
+# Generation: local ZeroGPU inference (primary), cloud OpenAI-compatible
+# endpoint (backup, only used if local inference raises an error)
+# ============================================================
+
+
+def _api_message(m: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip internal-only bookkeeping fields before sending a message upstream."""
+    out = {"role": m["role"], "content": m.get("content") or ""}
+    if m.get("tool_calls"):
+        out["tool_calls"] = [{
+            "id": tc["id"],
+            "type": "function",
+            "function": {
+                "name": tc["function"]["name"],
+                "arguments": json.dumps(tc["function"]["arguments"])
+                if isinstance(tc["function"]["arguments"], dict)
+                else tc["function"]["arguments"],
+            },
+        } for tc in m["tool_calls"]]
+    if m.get("tool_call_id"):
+        out["tool_call_id"] = m["tool_call_id"]
+    return out
+
+
+async def _generate_cloud(
+    messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
+    max_new_tokens: int,
+) -> Dict[str, Any]:
+    """Backup path: call an OpenAI-compatible /chat/completions API."""
+    if not OPENAI_BASE_URL:
+        raise Exception(
+            "Local inference failed and no cloud backup is configured. Set "
+            "OPENAI_BASE_URL, OPENAI_MODEL and OPENAI_API_KEY as Space secrets "
+            "to enable a cloud fallback."
+        )
+
+    url = f"{OPENAI_BASE_URL}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if OPENAI_API_KEY:
+        headers["Authorization"] = f"Bearer {OPENAI_API_KEY}"
+
     payload = {
-        "model": MODEL_NAME,
-        "prompt": prompt,
+        "model": OPENAI_MODEL,
+        "messages": [_api_message(m) for m in messages],
+        "tools": tools,
+        "tool_choice": "auto",
         "max_tokens": max_new_tokens,
         "temperature": 0.7,
         "top_p": 0.9,
-        "stop": ["\n<tool_response>", "<tool_response>"],
     }
 
-    async with httpx.AsyncClient() as client:
-        response = await client.post(url, json=payload, headers=headers, timeout=300.0)
-        
-    if response.status_code != 200:
-        raise Exception(f"vLLM API error {response.status_code}: {response.text}")
+    async def _do_post():
+        async with httpx.AsyncClient() as client:
+            response = await client.post(url, json=payload, headers=headers, timeout=300.0)
+        if response.status_code >= 500 or response.status_code == 429:
+            # Transient error (5xx proxy error, or 429 rate limit) - worth retrying
+            raise Exception(f"Cloud backup API error {response.status_code}: {response.text}")
+        if response.status_code != 200:
+            # Client error (auth, bad request, etc.) - retrying won't help
+            raise _NonRetryableError(f"Cloud backup API error {response.status_code}: {response.text}")
+        return response.json()
 
-    data = response.json()
-    return data["choices"][0]["text"]
+    data = await _retry_with_backoff(_do_post, retries=3, initial_delay=30.0, backoff=2.0)
+    message = data["choices"][0]["message"]
+
+    tool_call = None
+    raw_tool_calls = message.get("tool_calls")
+    if raw_tool_calls:
+        fn = raw_tool_calls[0]["function"]
+        try:
+            args = json.loads(fn.get("arguments") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            args = {}
+        tool_call = {"name": fn["name"], "arguments": args}
+
+    return {
+        "content": message.get("content") or "",
+        "reasoning_content": message.get("reasoning_content"),
+        "tool_call": tool_call,
+    }
+
+
+async def generate_response(
+    messages: List[Dict[str, Any]],
+    tools: List[Dict[str, Any]],
+    max_new_tokens: int = MAX_NEW_TOKENS,
+    mode: str = "auto",
+) -> Dict[str, Any]:
+    """Generate a response. `mode` is the Inference Mode switch value:
+    - "auto": local ZeroGPU inference, falling back to the cloud
+      OpenAI-compatible endpoint only if local inference raises.
+    - "local": local ZeroGPU inference only, errors surface directly.
+    - "cloud": cloud OpenAI-compatible endpoint only, local is skipped.
+    """
+    if mode == "cloud":
+        return await _generate_cloud(messages, tools, max_new_tokens)
+
+    try:
+        tok, _ = load_local_model()
+        prompt = tok.apply_chat_template(
+            messages, tools=tools, tokenize=False, add_generation_prompt=True
+        )
+        text = await asyncio.to_thread(_local_generate_sync, prompt, max_new_tokens)
+        return {"content": text, "reasoning_content": None, "tool_call": None}
+    except Exception as local_err:
+        if mode == "local":
+            raise
+        print(f"Local inference failed ({local_err}); falling back to cloud endpoint.")
+        return await _generate_cloud(messages, tools, max_new_tokens)
+
+
+GOAL_VAGUENESS_LABELS = {1: "Precise", 2: "Fairly precise", 3: "Moderate", 4: "Broad", 5: "Exploratory"}
+
+_DEFAULT_GOAL_INFO = {
+    "goal": None,  # filled in with the raw question if planning fails
+    "vagueness": 3,
+    "completion_criteria": "A clear, well-supported answer to the question, with sources.",
+}
+
+
+async def determine_research_goal(question: str, mode: str) -> Dict[str, Any]:
+    """Ask the model to turn the user's question into an explicit research
+    goal, rate how vague/open-ended it is (1=precise fact lookup, 5=broad
+    exploratory synthesis), and define what 'done' looks like at that level.
+    This lets the agent loop stop as soon as the goal is actually met instead
+    of always running to max_rounds."""
+    planning_prompt = (
+        "You are a research planning assistant. Given the user's question, define:\n"
+        "1. \"goal\": a one-sentence explicit statement of what needs to be researched.\n"
+        "2. \"vagueness\": an integer 1-5. 1 = a precise, fast, single-fact question "
+        "(e.g. 'what is the boiling point of ethanol'). 5 = a broad, open-ended, "
+        "exploratory question requiring synthesis across many sources/angles "
+        "(e.g. 'explore the state of AI safety research'). Use the full range based on "
+        "how narrow or broad the question actually is.\n"
+        "3. \"completion_criteria\": a short, concrete description of what 'done' looks "
+        "like for THIS goal at THIS vagueness level (e.g. vagueness 1: 'a single verified "
+        "fact with a source'; vagueness 5: 'a synthesized overview covering the major "
+        "distinct angles/sub-topics, each with supporting evidence').\n\n"
+        "Respond with ONLY a JSON object, no other text: "
+        '{"goal": "...", "vagueness": <int 1-5>, "completion_criteria": "..."}'
+    )
+    messages = [
+        {"role": "system", "content": planning_prompt},
+        {"role": "user", "content": question},
+    ]
+    try:
+        result = await generate_response(messages, tools=[], max_new_tokens=512, mode=mode)
+        raw = result["content"].strip()
+        if "```" in raw:
+            raw = raw.split("```")[1]
+            if raw.lower().startswith("json"):
+                raw = raw[4:]
+        data = json5.loads(raw)
+        vagueness = max(1, min(5, int(data.get("vagueness", 3))))
+        return {
+            "goal": str(data.get("goal") or question).strip(),
+            "vagueness": vagueness,
+            "completion_criteria": str(data.get("completion_criteria") or _DEFAULT_GOAL_INFO["completion_criteria"]).strip(),
+        }
+    except Exception as e:
+        print(f"Failed to determine research goal, using defaults: {e}")
+        return {**_DEFAULT_GOAL_INFO, "goal": question}
+
+
+def render_research_goal(goal_info: Dict[str, Any]) -> str:
+    vagueness = goal_info["vagueness"]
+    label = GOAL_VAGUENESS_LABELS.get(vagueness, "Moderate")
+    return f'''<div class="goal-card" style="background:#eef2ff;border:1px solid #c7d2fe;border-radius:8px;padding:0.75rem 1rem;margin:0.5rem 0;">
+        <div style="font-weight:600;color:#3730a3;">🎯 Research Goal</div>
+        <div style="margin-top:0.25rem;">{html.escape(goal_info["goal"])}</div>
+        <div style="margin-top:0.25rem;font-size:0.85em;color:#4338ca;">Vagueness: {vagueness}/5 ({label}) — stops once: {html.escape(goal_info["completion_criteria"])}</div>
+    </div>'''
 
 
 # ============================================================
 # Streaming Agent Runner
 # ============================================================
+_INFERENCE_MODE_MAP = {
+    "Auto (local + cloud backup)": "auto",
+    "Local only": "local",
+    "Cloud only": "cloud",
+}
+
+
 async def run_agent_streaming(
     question: str,
     serper_key: str,
-    max_rounds: int
+    max_rounds: int,
+    inference_mode: str = "Auto (local + cloud backup)"
 ) -> Generator[str, None, None]:
-    global tokenizer
+    mode = _INFERENCE_MODE_MAP.get(inference_mode, "auto")
 
     if not question.strip():
         yield "<p style='color: var(--body-text-color-subdued); text-align: center; padding: 2rem;'>Please enter a question to begin.</p>"
         return
 
-    if not serper_key:
+    if not JINA_MCP_BASE_URL:
         yield """<div class="error-message">
-            <p><strong>Serper API Key Required</strong></p>
-            <p>Please configure your Serper API Key in the left sidebar under <strong>Settings</strong>.</p>
-            <p>Don't have an API key? <a href="https://serper.dev/" target="_blank" style="color: #667eea; text-decoration: underline;">Get one here →</a></p>
+            <p><strong>Search Backend Required</strong></p>
+            <p>Set JINA_MCP_BASE_URL as a Space secret to enable web search.</p>
         </div>"""
-        return
-
-    # Load tokenizer for prompt formatting
-    try:
-        load_tokenizer()
-    except Exception as e:
-        yield f"<p style='color:#dc2626;'>Error loading tokenizer: {html.escape(str(e))}</p>"
         return
 
     browser = SimpleBrowser(serper_key)
     tools = json.loads(TOOL_CONTENT)
 
+    html_parts = [render_user_message(question)]
+    yield ''.join(html_parts)
+
+    goal_info = await determine_research_goal(question, mode)
+    html_parts.append(render_research_goal(goal_info))
+    yield ''.join(html_parts)
+
     system_prompt = DEVELOPER_CONTENT + f"\n\nToday's date: {datetime.now().strftime('%Y-%m-%d')}"
+    system_prompt += (
+        f"\n\nRESEARCH GOAL: {goal_info['goal']}\n"
+        f"VAGUENESS LEVEL: {goal_info['vagueness']}/5 (1=precise/fast, 5=broad/exploratory)\n"
+        f"COMPLETION CRITERIA: {goal_info['completion_criteria']}\n\n"
+        "After each step, explicitly assess whether the completion criteria above are "
+        "met by what you've gathered so far. If they ARE met, give your final answer and "
+        "end your response with the exact tag <goal_met>true</goal_met> — do not call "
+        "any more tools. If they are NOT yet met, keep researching (search/open more "
+        "sources as needed) and end your response with <goal_met>false</goal_met>."
+    )
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": question}
@@ -860,8 +1320,8 @@ async def run_agent_streaming(
 
     stop_strings = ["\n<tool_response>", "<tool_response>"]
 
-    html_parts = [render_user_message(question)]
-    yield ''.join(html_parts)
+    context_budget = await get_context_budget(mode)
+    print(f"Context budget for this run ({mode}): {context_budget} tokens")
 
     round_num = 0
 
@@ -871,12 +1331,14 @@ async def run_agent_streaming(
             html_parts.append(render_round_badge(round_num, max_rounds))
             yield ''.join(html_parts)
 
-            prompt = tokenizer.apply_chat_template(
-                messages,
-                tools=tools,
-                tokenize=False,
-                add_generation_prompt=True
-            )
+            # Proactive compression: keep the running history under budget
+            # instead of waiting to hit the model's hard context-length error.
+            if estimate_tokens(messages) > context_budget:
+                print(f"Round {round_num}: context over budget, compressing (keep_last_rounds=3)")
+                messages = compress_messages(messages, keep_last_rounds=3)
+                if estimate_tokens(messages) > context_budget:
+                    print(f"Round {round_num}: still over budget, compressing harder (keep_last_rounds=1)")
+                    messages = compress_messages(messages, keep_last_rounds=1)
 
             try:
                 print(f"\n{'='*60}")
@@ -886,9 +1348,16 @@ async def run_agent_streaming(
                 html_parts.append('<div class="thinking-streaming">Processing...</div>')
                 yield ''.join(html_parts)
 
-                # Call ZeroGPU function
-                generated = await generate_response(prompt, max_new_tokens=MAX_NEW_TOKENS)
-                
+                try:
+                    api_result = await generate_response(messages, tools, max_new_tokens=MAX_NEW_TOKENS, mode=mode)
+                except Exception as gen_err:
+                    if "context length" in str(gen_err).lower() or "context_length_exceeded" in str(gen_err).lower():
+                        print(f"Round {round_num}: hit context-length error, compressing hard and retrying once: {gen_err}")
+                        messages = compress_messages(messages, keep_last_rounds=1)
+                        api_result = await generate_response(messages, tools, max_new_tokens=MAX_NEW_TOKENS, mode=mode)
+                    else:
+                        raise
+
                 # Remove placeholder
                 html_parts.pop()
 
@@ -898,12 +1367,20 @@ async def run_agent_streaming(
                 yield ''.join(html_parts)
                 return
 
+            generated = api_result["content"]
             for stop_str in stop_strings:
                 if stop_str in generated:
                     generated = generated[:generated.find(stop_str)]
 
-            reasoning, content = extract_thinking(generated)
-            tool_call, clean_content = parse_tool_call(content)
+            if api_result.get("reasoning_content"):
+                reasoning, content = api_result["reasoning_content"], generated
+            else:
+                reasoning, content = extract_thinking(generated)
+
+            if api_result.get("tool_call"):
+                tool_call, clean_content = api_result["tool_call"], content
+            else:
+                tool_call, clean_content = parse_tool_call(content)
 
             if reasoning:
                 html_parts.append(render_thinking_collapsed(reasoning))
@@ -914,6 +1391,8 @@ async def run_agent_streaming(
                 args = tool_call.get("arguments", {})
                 html_parts.append(render_tool_call(fn_name, args, browser))
                 yield ''.join(html_parts)
+
+            clean_content = strip_goal_met_tag(clean_content)
 
             if clean_content.strip() and not tool_call:
                 rendered = render_citations(clean_content, browser)
@@ -967,7 +1446,8 @@ async def run_agent_streaming(
                 })
                 continue
 
-            if is_final_answer(generated):
+            goal_met = extract_goal_met(generated)
+            if goal_met is True or (goal_met is None and is_final_answer(generated)):
                 html_parts.append(render_completion())
                 yield ''.join(html_parts)
                 break
@@ -2351,6 +2831,8 @@ def create_interface():
 
         logo_base64 = image_to_base64(logo_path)
         title_base64 = image_to_base64(title_path)
+        lambda_path = os.path.join(script_dir, "lambda.png")
+        lambda_base64 = image_to_base64(lambda_path)
 
         # Build header HTML with base64 images
         header_html = f"""
@@ -2377,8 +2859,11 @@ def create_interface():
 
         gr.HTML("""
 <div style="display: flex; gap: 0px; justify-content: center; flex-wrap: wrap; margin-top: 0px; margin-bottom: 24px;">
-    <a href="https://boiled-honeycup-4c7.notion.site/OpenResearcher-A-Fully-Open-Pipeline-for-Long-Horizon-Deep-Research-Trajectory-Synthesis-2f7e290627b5800cb3a0cd7e8d6ec0ea?source=copy_link" target="_blank">
-        <img src="https://img.shields.io/badge/Blog-4285F4?style=for-the-badge&logo=google-chrome&logoColor=white" alt="Blog" style="height: 28px;">
+    <a href="https://arxiv.org/abs/2603.20278" target="_blank">
+        <img src="https://img.shields.io/badge/arXiv-B31B1B?style=for-the-badge&logo=arXiv&logoColor=white" alt="arXiv" style="height: 28px;">
+    </a>
+    <a href="https://huggingface.co/papers/2603.20278" target="_blank">
+        <img src="https://img.shields.io/badge/Paper-FFD966?style=for-the-badge&logo=huggingface&logoColor=ffffff" alt="Paper" style="height: 28px;">
     </a>
     <a href="https://github.com/TIGER-AI-Lab/OpenResearcher" target="_blank">
         <img src="https://img.shields.io/badge/Github-181717?style=for-the-badge&logo=github&logoColor=white" alt="Github" style="height: 28px;">
@@ -2388,6 +2873,9 @@ def create_interface():
     </a>
     <a href="https://huggingface.co/OpenResearcher/Nemotron-3-Nano-30B-A3B" target="_blank">
         <img src="https://img.shields.io/badge/Model-FFD966?style=for-the-badge&logo=huggingface&logoColor=ffffff" alt="Model" style="height: 28px;">
+    </a>
+    <a href="https://huggingface.co/spaces/OpenResearcher/OpenResearcher" target="_blank">
+        <img src="https://img.shields.io/badge/Demo-F97316.svg?style=for-the-badge&logo=gradio&logoColor=white" alt="Demo" style="height: 28px;">
     </a>
     <a href="https://huggingface.co/datasets/OpenResearcher/OpenResearcher-Eval-Logs/tree/main" target="_blank">
         <img src="https://img.shields.io/badge/Eval%20Logs-755BB4?style=for-the-badge&logo=google-sheets&logoColor=white" alt="Eval Logs" style="height: 28px;">
@@ -2415,6 +2903,12 @@ def create_interface():
                         elem_id="serper-api-input",
                         container=False,
                         visible=False
+                    )
+                    inference_mode_input = gr.Radio(
+                        choices=["Auto (local + cloud backup)", "Local only", "Cloud only"],
+                        value="Auto (local + cloud backup)",
+                        label="Inference Mode",
+                        elem_id="inference-mode-radio"
                     )
                     max_rounds_input = gr.Slider(
                         minimum=1,
@@ -2512,22 +3006,42 @@ def create_interface():
                     stop_btn = gr.Button("⏹ Stop", variant="stop", scale=1)
                     clear_btn = gr.Button("🗑 Clear", scale=1)
 
+                # Lambda sponsor banner
+                _lambda_img_tag = f'<img src="{lambda_base64}" alt="Lambda" style="height:22px; vertical-align:middle; margin-left:8px;">' if lambda_base64 else '<span style="font-weight:bold;">λ</span>'
+                gr.HTML(f"""
+                <div style="
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    gap: 0;
+                    margin-top: 8px;
+                    font-size: 13px;
+                    color: #6b7280;
+                ">
+                    <span>Service Deployed on </span>
+                    <a href="https://lambda.ai/" target="_blank" rel="noopener noreferrer"
+                       style="display:inline-flex; align-items:center; color:inherit; text-decoration:none;">
+                        {_lambda_img_tag}
+                    </a>
+                </div>
+                """)
+
         # Function to hide welcome and show output
-        async def start_research(question, serper_key, max_rounds):
+        async def start_research(question, serper_key, max_rounds, inference_mode):
             # Generator that first hides welcome, then streams results
             # Also clears the input box for the next question
-            
+
             # Initial yield to immediately clear welcome, show loading in output, and clear input
             # IMPORTANT: Don't use empty string for output, or JS will hide the output area!
             yield "", '<div style="text-align: center; padding: 2rem; color: #6b7280;">Delving into it...</div>', ""
-            
-            async for result in run_agent_streaming(question, serper_key, max_rounds):
+
+            async for result in run_agent_streaming(question, serper_key, max_rounds, inference_mode):
                 yield "", result, ""
 
         # Event handlers
         submit_event = submit_btn.click(
             fn=start_research,
-            inputs=[question_input, serper_input, max_rounds_input],
+            inputs=[question_input, serper_input, max_rounds_input, inference_mode_input],
             outputs=[welcome_html, output_area, question_input],
             show_progress="hidden",
             concurrency_limit=20
@@ -2535,7 +3049,7 @@ def create_interface():
 
         question_input.submit(
             fn=start_research,
-            inputs=[question_input, serper_input, max_rounds_input],
+            inputs=[question_input, serper_input, max_rounds_input, inference_mode_input],
             outputs=[welcome_html, output_area, question_input],
             show_progress="hidden",
             concurrency_limit=20
@@ -2566,4 +3080,4 @@ if __name__ == "__main__":
     print("OpenResearcher DeepSearch Agent - ZeroGPU Space")
     print("="*60)
     demo = create_interface()
-    demo.queue(default_concurrency_limit=20).launch()
+    demo.queue(default_concurrency_limit=20).launch(ssr_mode=False)

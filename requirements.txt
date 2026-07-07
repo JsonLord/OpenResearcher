@@ -9,3 +9,5 @@ sentencepiece
 protobuf
 json5
 accelerate
+mcp
+pyyaml
