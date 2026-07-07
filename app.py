@@ -13,8 +13,10 @@ import re
 import time
 import html
 import asyncio
+import shared_utils
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, Generator
+import importlib
 import traceback
 import base64
 import torch
@@ -539,94 +541,11 @@ def _local_generate_sync(prompt: str, max_new_tokens: int) -> str:
 # ============================================================
 # Text Processing
 # ============================================================
-def extract_thinking(text: str) -> Tuple[Optional[str], str]:
-    reasoning_content = None
-    content = text
-
-    if '<think>' in content and '</think>' in content:
-        match = re.search(r'<think>(.*?)</think>', content, re.DOTALL)
-        if match:
-            reasoning_content = match.group(1).strip()
-            content = content.replace(match.group(0), "").strip()
-    elif '</think>' in content:
-        match = re.search(r'^(.*?)</think>', content, re.DOTALL)
-        if match:
-            reasoning_content = match.group(1).strip()
-            content = content.replace(match.group(0), "").strip()
-
-    return reasoning_content, content
-
-
-def parse_tool_call(text: str) -> Tuple[Optional[Dict], str]:
-    tool_call_text = None
-    content = text
-
-    if '<tool_call>' in content and '</tool_call>' in content:
-        match = re.search(r'<tool_call>(.*?)</tool_call>', content, re.DOTALL)
-        if match:
-            tool_call_text = match.group(1).strip()
-            content = content.replace(match.group(0), "").strip()
-    elif '</tool_call>' in content:
-        match = re.search(r'^(.*?)</tool_call>', content, re.DOTALL)
-        if match:
-            tool_call_text = match.group(1).strip()
-            content = content.replace(match.group(0), "").strip()
-
-    if tool_call_text:
-        try:
-            if "```json" in tool_call_text:
-                tool_call_text = tool_call_text.split("```json")[1].split("```")[0].strip()
-            elif "```" in tool_call_text:
-                tool_call_text = tool_call_text.split("```")[1].split("```")[0].strip()
-
-            parsed = json5.loads(tool_call_text)
-            return parsed, content
-        except:
-            pass
-
-        func_match = re.search(r'<function=([\w.]+)>', tool_call_text)
-        if func_match:
-            tool_name = func_match.group(1)
-            tool_args = {}
-            params = re.finditer(r'<parameter=([\w]+)>\s*(.*?)\s*</parameter>', tool_call_text, re.DOTALL)
-            for p in params:
-                param_name = p.group(1)
-                param_value = p.group(2).strip()
-                if param_value.startswith('"') and param_value.endswith('"'):
-                    param_value = param_value[1:-1]
-                try:
-                    if param_value.isdigit():
-                        param_value = int(param_value)
-                except:
-                    pass
-                tool_args[param_name] = param_value
-
-            return {"name": tool_name, "arguments": tool_args}, content
-
-    return None, content
-
-
-def is_final_answer(text: str) -> bool:
-    t = text.lower()
-    return (
-        ('<answer>' in t and '</answer>' in t) or
-        'final answer:' in t or
-        ('exact answer:' in t and 'confidence:' in t)
-    )
-
-
-def extract_goal_met(text: str) -> Optional[bool]:
-    """Look for the explicit <goal_met>true|false</goal_met> tag the model is
-    instructed to emit each round. Returns None if absent (caller should fall
-    back to the older is_final_answer() heuristic)."""
-    match = re.search(r'<goal_met>\s*(true|false)\s*</goal_met>', text, re.IGNORECASE)
-    if match:
-        return match.group(1).lower() == "true"
-    return None
-
-
-def strip_goal_met_tag(text: str) -> str:
-    return re.sub(r'<goal_met>\s*(?:true|false)\s*</goal_met>', '', text, flags=re.IGNORECASE).strip()
+extract_thinking = shared_utils.extract_thinking
+parse_tool_call = shared_utils.parse_tool_call
+is_final_answer = shared_utils.is_final_answer
+extract_goal_met = shared_utils.extract_goal_met
+strip_goal_met_tag = shared_utils.strip_goal_met_tag
 
 # ============================================================
 # HTML Rendering Helpers (From app_local.py)
@@ -684,15 +603,7 @@ def render_thinking_streaming(text: str) -> str:
     escaped = html.escape(text)
     return f'<div class="thinking-streaming">{escaped}</div>'
 
-def render_thinking_collapsed(text: str) -> str:
-    """Render thinking content in collapsed mode after completion."""
-    escaped = html.escape(text)
-    preview = text[:100] + "..." if len(text) > 100 else text
-    preview_escaped = html.escape(preview)
-    return f'''<details class="thinking-collapsed">
-<summary>Thought process: "{preview_escaped}"</summary>
-<div class="thinking-content">{escaped}</div>
-</details>'''
+render_thinking_collapsed = shared_utils.render_thinking_collapsed
 
 def render_tool_call(fn_name: str, args: dict, browser: SimpleBrowser = None) -> str:
     """Render a tool call card with unified format and subtle distinction."""
@@ -917,8 +828,7 @@ def render_tool_result(result: str, fn_name: str) -> str:
 <div class="result-content-expanded" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', sans-serif; line-height: 1.7; color: #374151;">{title_html}{formatted_result}</div>
 </div>'''
 
-def render_round_badge(round_num: int, max_rounds: int) -> str:
-    return f'<div class="round-badge">Round {round_num}/{max_rounds}</div>'
+render_round_badge = shared_utils.render_round_badge
 
 def render_answer(text: str, browser: SimpleBrowser) -> str:
     rendered = render_citations(text, browser)
@@ -927,11 +837,7 @@ def render_answer(text: str, browser: SimpleBrowser) -> str:
 def render_completion() -> str:
     return '<div class="completion-msg">Research Complete</div>'
 
-def render_user_message(question: str) -> str:
-    escaped = html.escape(question)
-    return f'''<div class="user-message-bubble">
-<div class="user-message-content">{escaped}</div>
-</div>'''
+render_user_message = shared_utils.render_user_message
 
 
 
@@ -972,38 +878,8 @@ async def _retry_with_backoff(coro_factory, retries: int = 3, initial_delay: flo
 # ============================================================
 
 
-def estimate_tokens(messages: List[Dict[str, Any]]) -> int:
-    """Fast, provider-agnostic approximation (~4 chars/token) - good enough
-    to trigger compression before the model's own hard error does."""
-    total_chars = 0
-    for m in messages:
-        total_chars += len(str(m.get("content") or ""))
-        if m.get("tool_calls"):
-            total_chars += len(json.dumps(m["tool_calls"]))
-    return total_chars // 4
-
-
-def compress_messages(messages: List[Dict[str, Any]], keep_last_rounds: int = 3) -> List[Dict[str, Any]]:
-    """Keep the system+user messages and the most recent rounds verbatim;
-    aggressively truncate older assistant/tool content to a short excerpt."""
-    if len(messages) < 2:
-        return messages
-    head = messages[:2]
-    rest = messages[2:]
-    tail_count = keep_last_rounds * 2
-    if len(rest) <= tail_count:
-        return messages
-
-    body, tail = rest[:-tail_count], rest[-tail_count:]
-    compressed_body = []
-    for m in body:
-        content = m.get("content") or ""
-        if len(content) > 400:
-            omitted = len(content) - 400
-            content = content[:400] + f"\n...[{omitted} chars truncated to save context]"
-            m = {**m, "content": content}
-        compressed_body.append(m)
-    return head + compressed_body + tail
+estimate_tokens = shared_utils.estimate_tokens
+compress_messages = shared_utils.compress_messages
 
 
 # Field names various OpenAI-compatible servers (vLLM, OpenRouter, LocalAI,
@@ -1266,6 +1142,13 @@ def render_research_goal(goal_info: Dict[str, Any]) -> str:
 # ============================================================
 # Streaming Agent Runner
 # ============================================================
+def get_web_agent_runner():
+    try:
+        web_agent_runner = importlib.import_module("web_agent_runner")
+        return web_agent_runner.run_web_agent_streaming
+    except ImportError:
+        return None
+
 _INFERENCE_MODE_MAP = {
     "Auto (local + cloud backup)": "auto",
     "Local only": "local",
@@ -3027,7 +2910,7 @@ def create_interface():
                 """)
 
         # Function to hide welcome and show output
-        async def start_research(question, serper_key, max_rounds, inference_mode):
+        async def start_research(question, serper_key, max_rounds, inference_mode, agent_type):
             # Generator that first hides welcome, then streams results
             # Also clears the input box for the next question
 
@@ -3035,13 +2918,28 @@ def create_interface():
             # IMPORTANT: Don't use empty string for output, or JS will hide the output area!
             yield "", '<div style="text-align: center; padding: 2rem; color: #6b7280;">Delving into it...</div>', ""
 
-            async for result in run_agent_streaming(question, serper_key, max_rounds, inference_mode):
-                yield "", result, ""
+            if agent_type == "Deep Research":
+                async for result in run_agent_streaming(question, serper_key, max_rounds, inference_mode):
+                    yield "", result, ""
+            else:
+                web_runner = get_web_agent_runner()
+                if web_runner:
+                    async for result in web_runner(question, max_rounds, inference_mode):
+                        yield "", result, ""
+                else:
+                    yield "", '<div class="error-message">Web Action Mode not available.</div>', ""
+
+        agent_type_input = gr.Dropdown(
+            choices=["Deep Research", "Web Action"],
+            value="Deep Research",
+            label="Agent Mode",
+            elem_id="agent-type-dropdown"
+        )
 
         # Event handlers
         submit_event = submit_btn.click(
             fn=start_research,
-            inputs=[question_input, serper_input, max_rounds_input, inference_mode_input],
+            inputs=[question_input, serper_input, max_rounds_input, inference_mode_input, agent_type_input],
             outputs=[welcome_html, output_area, question_input],
             show_progress="hidden",
             concurrency_limit=20
@@ -3049,7 +2947,7 @@ def create_interface():
 
         question_input.submit(
             fn=start_research,
-            inputs=[question_input, serper_input, max_rounds_input, inference_mode_input],
+            inputs=[question_input, serper_input, max_rounds_input, inference_mode_input, agent_type_input],
             outputs=[welcome_html, output_area, question_input],
             show_progress="hidden",
             concurrency_limit=20
